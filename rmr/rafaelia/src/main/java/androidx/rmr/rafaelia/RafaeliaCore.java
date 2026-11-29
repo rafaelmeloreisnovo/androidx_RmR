@@ -186,7 +186,7 @@ public final class RafaeliaCore {
             long source, int sourceOffset, long target, int targetOffset, int count);
     private static native int nativeCapabilityRead(long token, int offset);
     private static native boolean nativeCapabilityWrite(long token, int offset, byte value);
-    private static native boolean nativeCopyDirectBuffers(
+    private static native boolean nativeCopyDirectBuffersChecked(
             @NonNull ByteBuffer source, int sourceOffset,
             @NonNull ByteBuffer target, int targetOffset, int count);
 
@@ -751,9 +751,15 @@ public final class RafaeliaCore {
         
         // Borrow the live ByteBuffer objects inside JNI: no raw address escapes.
         // JNI rechecks native capacity, and uses memmove for overlapping views.
-        if (sNativeAvailable && src.isDirect() && dst.isDirect()
-                && nativeCopyDirectBuffers(src, srcOffset, dst, dstOffset, length)) {
-            return;
+        if (sNativeAvailable && sBoundedNativeCopyAvailable
+                && src.isDirect() && dst.isDirect()) {
+            try {
+                if (nativeCopyDirectBuffersChecked(src, srcOffset, dst, dstOffset, length)) {
+                    return;
+                }
+            } catch (UnsatisfiedLinkError e) {
+                sBoundedNativeCopyAvailable = false;
+            }
         }
 
         // Non-direct / JVM-only fallback: snapshot before writing, including

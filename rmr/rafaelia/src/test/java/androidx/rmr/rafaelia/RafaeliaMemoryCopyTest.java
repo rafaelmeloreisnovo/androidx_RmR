@@ -83,6 +83,15 @@ public class RafaeliaMemoryCopyTest {
     }
 
     @Test
+    public void nativeCopySymbolsHaveDistinctReturnContracts() throws Exception {
+        Class<?>[] args = {ByteBuffer.class, int.class, ByteBuffer.class, int.class, int.class};
+        assertEquals(void.class, RafaeliaCore.class
+                .getDeclaredMethod("nativeCopyDirectBuffers", args).getReturnType());
+        assertEquals(boolean.class, RafaeliaCore.class
+                .getDeclaredMethod("nativeCopyDirectBuffersChecked", args).getReturnType());
+    }
+
+    @Test
     public void capacityOverflowRejected() {
         ByteBuffer src = ByteBuffer.allocate(4);
         ByteBuffer dst = ByteBuffer.allocate(4);

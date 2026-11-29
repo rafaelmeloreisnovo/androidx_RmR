@@ -893,58 +893,58 @@ Java_androidx_rmr_rafaelia_RafaeliaCore_nativePrefetch(
 }
 
 
-/*
- * Bounded copy boundary: Java passes direct ByteBuffer objects, not addresses.
- * The JNI references preserve reachability during the synchronous call.
- * Offsets are bytes; JNI capacity is rechecked against underlying direct views.
- */
-JNIEXPORT void JNICALL
-Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCopyDirectBuffers(
-        JNIEnv* env, jclass clazz,
-        jobject source, jint sourceOffset,
-        jobject destination, jint destinationOffset, jint length) {
-    (void)clazz;
-    bool valid = source != nullptr && destination != nullptr &&
-            sourceOffset >= 0 && destinationOffset >= 0 && length >= 0;
-    if (valid) {
-        const jlong aCapacity = env->GetDirectBufferCapacity(source);
-        const jlong bCapacity = env->GetDirectBufferCapacity(destination);
-        valid = aCapacity >= 0 && bCapacity >= 0 &&
-                static_cast<jlong>(sourceOffset) <= aCapacity &&
-                static_cast<jlong>(destinationOffset) <= bCapacity &&
-                static_cast<jlong>(length) <= aCapacity - sourceOffset &&
-                static_cast<jlong>(length) <= bCapacity - destinationOffset;
-    }
-    if (valid && length > 0) {
-        jclass bufferClass = env->GetObjectClass(destination);
-        if (bufferClass == nullptr) return; // pending VM exception
-        jmethodID readOnly = env->GetMethodID(bufferClass, "isReadOnly", "()Z");
-        env->DeleteLocalRef(bufferClass);
-        if (readOnly == nullptr) return; // pending VM exception
-        valid = env->CallBooleanMethod(destination, readOnly) == JNI_FALSE;
-        if (env->ExceptionCheck()) return;
-    }
-    void* a = nullptr;
-    void* b = nullptr;
-    if (valid && length > 0) {
-        a = env->GetDirectBufferAddress(source);
-        b = env->GetDirectBufferAddress(destination);
-        valid = a != nullptr && b != nullptr;
-    }
-    if (!valid) {
-        jclass klass = env->FindClass("java/lang/IllegalArgumentException");
-        if (klass != nullptr) {
-            env->ThrowNew(klass, "Invalid direct buffer capacity, mutability or offset");
-            env->DeleteLocalRef(klass);
-        }
-        return;
-    }
-    if (length == 0) return;
-    memmove(static_cast<unsigned char*>(b) + destinationOffset,
-            static_cast<const unsigned char*>(a) + sourceOffset,
-            static_cast<size_t>(length));
+/* Shared bounded copy: JNI keeps both buffers alive for the call. */
+static bool rmr_copy_direct_buffers_checked(
+        JNIEnv* env, jobject src, jint src_offset,
+        jobject dst, jint dst_offset, jint count) {
+    if (!src || !dst || src_offset < 0 || dst_offset < 0 || count < 0) return false;
+    const jlong src_capacity = env->GetDirectBufferCapacity(src);
+    const jlong dst_capacity = env->GetDirectBufferCapacity(dst);
+    if (src_capacity < 0 || dst_capacity < 0 ||
+        static_cast<jlong>(src_offset) > src_capacity ||
+        static_cast<jlong>(dst_offset) > dst_capacity ||
+        static_cast<jlong>(count) > src_capacity - src_offset ||
+        static_cast<jlong>(count) > dst_capacity - dst_offset)
+        return false;
+    if (count == 0) return true;
+    jclass buffer_class = env->GetObjectClass(dst);
+    if (buffer_class == nullptr) return false;
+    jmethodID read_only = env->GetMethodID(buffer_class, "isReadOnly", "()Z");
+    env->DeleteLocalRef(buffer_class);
+    if (read_only == nullptr) return false;
+    const jboolean immutable = env->CallBooleanMethod(dst, read_only);
+    if (env->ExceptionCheck() || immutable != JNI_FALSE) return false;
+    const void* src_ptr = env->GetDirectBufferAddress(src);
+    void* dst_ptr = env->GetDirectBufferAddress(dst);
+    if (!src_ptr || !dst_ptr) return false;
+    memmove(static_cast<unsigned char*>(dst_ptr) + dst_offset,
+            static_cast<const unsigned char*>(src_ptr) + src_offset,
+            static_cast<size_t>(count));
+    return true;
 }
 
+/* Preserve the legacy void JNI ABI and its exception contract. */
+JNIEXPORT void JNICALL
+Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCopyDirectBuffers(
+        JNIEnv* env, jclass, jobject src, jint src_offset,
+        jobject dst, jint dst_offset, jint count) {
+    if (rmr_copy_direct_buffers_checked(env, src, src_offset, dst, dst_offset, count)
+            || env->ExceptionCheck()) return;
+    jclass klass = env->FindClass("java/lang/IllegalArgumentException");
+    if (klass != nullptr) {
+        env->ThrowNew(klass, "Invalid direct buffer capacity, mutability or offset");
+        env->DeleteLocalRef(klass);
+    }
+}
+
+/* New symbol: do not bind a boolean call to an older void-returning library. */
+JNIEXPORT jboolean JNICALL
+Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCopyDirectBuffersChecked(
+        JNIEnv* env, jclass, jobject src, jint src_offset,
+        jobject dst, jint dst_offset, jint count) {
+    return rmr_copy_direct_buffers_checked(env, src, src_offset, dst, dst_offset, count)
+            ? JNI_TRUE : JNI_FALSE;
+}
 
 /* The new ownership API uses opaque generation tokens, NEVER raw jlong addresses. */
 JNIEXPORT jlong JNICALL Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCapabilityAllocate(
@@ -983,28 +983,4 @@ JNIEXPORT jboolean JNICALL Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCapabil
     return rmr_cap_write(static_cast<uint64_t>(token), static_cast<size_t>(offset),
                          static_cast<uint8_t>(value)) ? JNI_TRUE : JNI_FALSE;
 }
-/* Hot-path migration: borrow jobject during JNI, check its actual capacity,
- * avoid pointer escape and preserve buffer position; memmove handles overlap. */
-JNIEXPORT jboolean JNICALL Java_androidx_rmr_rafaelia_RafaeliaCore_nativeCopyDirectBuffers(
-        JNIEnv* env, jclass, jobject src, jint src_offset,
-        jobject dst, jint dst_offset, jint count) {
-    if (!src || !dst || src_offset < 0 || dst_offset < 0 || count < 0) return JNI_FALSE;
-    const jlong src_capacity = env->GetDirectBufferCapacity(src);
-    const jlong dst_capacity = env->GetDirectBufferCapacity(dst);
-    if (src_capacity < 0 || dst_capacity < 0 ||
-        static_cast<jlong>(src_offset) > src_capacity ||
-        static_cast<jlong>(dst_offset) > dst_capacity ||
-        static_cast<jlong>(count) > src_capacity - src_offset ||
-        static_cast<jlong>(count) > dst_capacity - dst_offset)
-        return JNI_FALSE;
-    if (count == 0) return JNI_TRUE;
-    const void* src_ptr = env->GetDirectBufferAddress(src);
-    void* dst_ptr = env->GetDirectBufferAddress(dst);
-    if (!src_ptr || !dst_ptr) return JNI_FALSE;
-    memmove(static_cast<uint8_t*>(dst_ptr) + dst_offset,
-            static_cast<const uint8_t*>(src_ptr) + src_offset,
-            static_cast<size_t>(count));
-    return JNI_TRUE;
-}
-
 } // extern "C"
